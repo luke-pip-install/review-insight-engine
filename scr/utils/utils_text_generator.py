@@ -13,6 +13,7 @@ os.environ["TOKENIZERS_PARALLELISM"] = "false"
 import torch
 from scr.config import config
 from transformers import AutoTokenizer, AutoModelForCausalLM
+from pathlib import Path
 from typing import Optional
 import threading
 import time
@@ -28,13 +29,14 @@ class TextGenerator:
     """
     A class for generating topics from hotel review text using language models.
     """
-    def __init__(self):
+    def __init__(self, model_directory: Optional[Path] = None):
         """
         Initialize the TextGenerator with pre-trained models.
         """
 
-        # Load pre-trained tokenizer with fast tokenization for better performance
-        self.tokenizer = AutoTokenizer.from_pretrained(config.LLM_MODEL_PATH, use_fast=True)
+        source = str(model_directory) if model_directory else config.LLM_MODEL_PATH
+        local_only = model_directory is not None
+        self.tokenizer = AutoTokenizer.from_pretrained(source, use_fast=True, local_files_only=local_only)
 
         # Configure padding token - use EOS token if pad token is not available
         if self.tokenizer.pad_token_id is None:
@@ -44,13 +46,62 @@ class TextGenerator:
         self.tokenizer.padding_side = "left"
 
         # Load pre-trained causal language model with configured precision
-        self.model = AutoModelForCausalLM.from_pretrained(config.LLM_MODEL_PATH, dtype=config.dtype)
+        self.model = AutoModelForCausalLM.from_pretrained(source, dtype=config.dtype, local_files_only=local_only)
         
         # Move model to configured device (CPU/GPU) and set to evaluation mode
         self.model.to(config.device)
         self.model.eval()  # Disable dropout and batch normalization for inference
 
     # Private Methods for Topic Caching
+
+    def get_specific_topics(self, comments: list[tuple[str, str]]) -> list[str]:
+        """Generate one short topic label for each aspect and its review text."""
+        instruction = (
+            "Name the main specific topic of the hotel guest's comment. "
+            "Answer with one English phrase of two to five words. "
+            "Name the object or process and the detail discussed. "
+            "Refer to people by their role. Use Unknown for a comment with no specific detail."
+        )
+        examples = [
+            {"role": "user", "content": "The front desk took ages to give us the room key."},
+            {"role": "assistant", "content": "Check-In Wait Time"},
+            {"role": "user", "content": "Breakfast had a huge spread of pastries and fruit."},
+            {"role": "assistant", "content": "Breakfast Variety"},
+            {"role": "user", "content": "The housekeepers forgot to replace our used towels."},
+            {"role": "assistant", "content": "Housekeeping Towel Replacement"},
+        ]
+        chats = [
+            [
+                {"role": "system", "content": f"{instruction} Focus on details about {aspect}."},
+                *examples,
+                {"role": "user", "content": review_text[:1800]},
+            ]
+            for aspect, review_text in comments
+        ]
+        inputs = self.tokenizer.apply_chat_template(
+            chats, tokenize=True, add_generation_prompt=True, enable_thinking=False,
+            padding=True, return_dict=True, return_tensors="pt",
+        ).to(config.device)
+        with torch.inference_mode():
+            outputs = self.model.generate(
+                **inputs, max_new_tokens=20, do_sample=False,
+                pad_token_id=self.tokenizer.pad_token_id,
+                temperature=None, top_p=None, top_k=None,
+            )
+
+        answers = self.tokenizer.batch_decode(
+            outputs[:, inputs["input_ids"].shape[1]:], skip_special_tokens=True,
+        )
+        topics = []
+        for (aspect, _), answer in zip(comments, answers, strict=True):
+            topic = answer.strip().split("\n", 1)[0].strip().strip('"')
+            prefix, separator, detail = topic.partition(":")
+            if separator and prefix.casefold() in {"topic", aspect.casefold()}:
+                topic = detail.strip()
+            if not topic or len(topic.split()) > 7 or topic.casefold() == aspect.casefold():
+                topic = "Unknown"
+            topics.append(topic)
+        return topics
 
     def _get_db(self) -> SqliteDict:
         """

@@ -220,8 +220,12 @@ def _correct_cached(w: str) -> str:
         _db_set(lw, lw)  # Cache the correct word
         return lw
 
-    # Apply spell correction
-    fixed = spell.correction(lw) or lw  # Use original if no correction found
+    # Each spelling edit can remove at most one character outside the dictionary.
+    letters = spell.word_frequency.letters
+    if sum(letter not in letters for letter in lw) > spell.distance:
+        fixed = lw
+    else:
+        fixed = spell.correction(lw) or lw
     _db_set(lw, fixed)  # Cache the correction
     return fixed
 

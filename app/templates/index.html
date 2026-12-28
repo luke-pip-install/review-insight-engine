@@ -1,0 +1,159 @@
+{% macro icon(name) -%}<svg class="icon" aria-hidden="true"><use href="#{{ name }}"/></svg>{%- endmacro %}
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#fff0d0">
+    <title>Staylens · Hotel review insights</title>
+    <link rel="icon" type="image/svg+xml" href="/static/mark.svg">
+    <link rel="preload" href="/static/fonts/display.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="preload" href="/static/riviera.png" as="image">
+    <link rel="stylesheet" href="/static/site.css">
+    <script defer src="/static/site.js"></script>
+</head>
+<body data-view="home">
+    {% include "icons.html" %}
+    <div class="landscape" aria-hidden="true"></div>
+    <header class="masthead">
+        <a class="brand" href="#" aria-label="Staylens home">
+            <img src="/static/mark.svg" width="48" alt="">Staylens
+        </a>
+        <nav aria-label="Main">
+            <button class="plain" id="how-button">How it works</button>
+            <div class="recent">
+                <button class="pill" id="recent-button" aria-label="Recent reports" aria-expanded="false" aria-controls="reports">
+                    {{ icon("history") }} <span>Recent reports</span> {{ icon("chevron") }}
+                </button>
+                <section class="popover" id="reports" aria-label="Recent reports" hidden></section>
+            </div>
+        </nav>
+    </header>
+
+    <main>
+        <section id="home" class="welcome">
+            <h1>The real story<br>behind <em>every stay.</em></h1>
+            <p class="lead">See what hotel guests loved, what fell short, and why.</p>
+            <div class="search-area">
+                <form id="hotel-search" role="search">
+                    {{ icon("search") }}
+                    <input id="query" type="text" role="combobox" aria-label="Search by hotel name or city"
+                           placeholder="Search by hotel name or city" aria-haspopup="listbox" aria-expanded="false"
+                           aria-controls="matches" aria-autocomplete="list" autocomplete="off" maxlength="140"
+                           spellcheck="false" enterkeyhint="search">
+                    <button class="icon-button" type="button" id="clear" hidden aria-label="Clear search">{{ icon("close") }}</button>
+                    <button class="action" type="submit" aria-label="Search"><span>Search</span>{{ icon("arrow") }}</button>
+                </form>
+                <div class="popover" id="suggestions" hidden>
+                    <div id="search-message" class="message" role="status"></div>
+                    <div role="listbox" id="matches" aria-label="Matching hotels"></div>
+                </div>
+            </div>
+            {% if crown %}
+            <p class="example">Try it with <a href="#report/crown">Crown Towers Sydney {{ icon("external") }}</a></p>
+            {% endif %}
+        </section>
+
+        <section class="process panel" id="process" hidden>
+            <div id="status-art">{{ icon("hotel") }}</div>
+            <div role="status">
+                <h1 id="process-title"></h1>
+                <p class="where" id="process-property"></p>
+                <p id="process-message"></p>
+            </div>
+            <ol id="stages">
+                <li data-stage="collect">Collect written reviews</li>
+                <li data-stage="group">Group feedback by category</li>
+                <li data-stage="predict">Predict ratings and identify topics</li>
+                <li data-stage="summarize">Prepare your report</li>
+            </ol>
+            <p id="duration">Large hotels can take several minutes. You can return through Recent reports.</p>
+            <button id="retry" class="action" hidden>Try again {{ icon("arrow") }}</button>
+            <a class="text-link" href="#">{{ icon("back") }} New search</a>
+        </section>
+
+        <section id="dashboard" hidden>
+            <div class="report-nav">
+                <a class="text-link" href="#">{{ icon("back") }} New search</a>
+                <button id="refresh" class="text-link">{{ icon("history") }} Refresh reviews</button>
+            </div>
+            <h1 id="hotel-name"></h1>
+            <div class="metadata">
+                <span>{{ icon("pin") }} <span id="hotel-location"></span></span>
+                <span id="review-total"></span>
+                <span id="saved-at"></span>
+            </div>
+            <div class="overview">
+                <div class="rating">
+                    <h2>Predicted rating</h2>
+                    <p><span id="score"></span> / 5</p>
+                    <div class="stars" aria-hidden="true">
+                        <div>{% for i in range(5) %}{{ icon("star") }}{% endfor %}</div>
+                        <div id="filled-stars">{% for i in range(5) %}{{ icon("star") }}{% endfor %}</div>
+                    </div>
+                </div>
+                <div class="brief">
+                    <h2>Guest feedback</h2>
+                    <p id="overview-text"></p>
+                    <p id="analysis-basis"></p>
+                </div>
+                <div class="sentiment">
+                    <h2>Sentiment</h2>
+                    <div class="track" aria-hidden="true"><span></span><span></span><span></span></div>
+                    <ul id="legend"></ul>
+                </div>
+            </div>
+            <div class="breakdown">
+                <article class="panel">
+                    <h2>Category ratings</h2>
+                    <p class="caption">Select a category to explore its feedback.</p>
+                    <div id="categories"></div>
+                </article>
+                <article class="panel themes">
+                    <div class="section-heading">
+                        <h2 id="themes-title">Recurring themes</h2>
+                        <label class="filter">
+                            <select id="category-select" aria-label="Filter feedback by category"></select>
+                            {{ icon("chevron") }}
+                        </label>
+                    </div>
+                    <p class="caption">Ranked by the number of reviews mentioning each topic.</p>
+                    <div class="theme-columns">
+                        <div><h3>{{ icon("up") }} Top compliments</h3><ul id="praise"></ul></div>
+                        <div><h3>{{ icon("up") }} Top complaints</h3><ul id="complaints"></ul></div>
+                    </div>
+                </article>
+            </div>
+            <section class="guest-voices">
+                <div class="section-heading">
+                    <h2>In guests’ words</h2>
+                    <div class="pages">
+                        <button id="previous" class="icon-button" aria-label="Previous excerpts">{{ icon("back") }}</button>
+                        <button id="next-page" class="icon-button" aria-label="Next excerpts">{{ icon("arrow") }}</button>
+                    </div>
+                </div>
+                <div id="quotes" aria-live="polite"></div>
+            </section>
+            <footer>
+                <div id="sources"></div>
+                <p>Ratings are model predictions for category excerpts. A review can mention several categories.</p>
+            </footer>
+        </section>
+    </main>
+    <dialog id="guide" aria-labelledby="guide-title">
+        <button class="icon-button" id="dismiss" aria-label="Close">{{ icon("close") }}</button>
+        <img src="/static/mark.svg" width="48" alt="">
+        <h2 id="guide-title">How Staylens works</h2>
+        <div class="guide-step">{{ icon("search") }}<div><h3>Find your hotel</h3>
+            <p>Search by name or city. Check the location and select the property to start a report.</p></div>
+        </div>
+        <div class="guide-step">{{ icon("chat") }}<div><h3>Read the feedback</h3>
+            <p>Staylens collects available written reviews from Google Travel and groups English feedback into categories like service, location, and value.</p></div>
+        </div>
+        <div class="guide-step">{{ icon("bars") }}<div><h3>Explore the results</h3>
+            <p>The model predicts 1–5 stars for each category excerpt. Scores of 4–5 count as positive, 3 as neutral, and 1–2 as negative. The overall score averages these predictions.</p>
+            <p>Check the original excerpts for context. Recent reports are stored locally, and you can refresh them to collect new reviews.</p></div>
+        </div>
+    </dialog>
+</body>
+</html>

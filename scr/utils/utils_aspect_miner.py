@@ -5,8 +5,10 @@ This module provides functionality to classify hotel review sentences into prede
 (e.g., room, staff, location, food) using word embeddings and centroid-based classification.
 """
 
-import numpy as np
+from pathlib import Path
 from typing import List, Tuple, Dict, Optional
+
+import numpy as np
 from scr.utils.utils_data import load_pickled_object
 from scr.config import config
 from scr.utils.utils_preprocess import de_phrase, normalize_and_cleanse
@@ -25,8 +27,18 @@ class AspectMiner:
         # Load pre-trained word embedding model (Word2Vec/FastText)
         self.model = load_pickled_object(config.ASPECT_MODEL)
         
-        # Load pre-computed aspect centroids for classification
-        self.centroids: Dict[str, np.ndarray] = load_pickled_object(config.ASPECT_CENTROIDS_PICKLE)
+        self.centroids: Dict[str, np.ndarray] = {}
+        centroid_path = getattr(config, "ASPECT_CENTROIDS_PICKLE", None)
+        if centroid_path and Path(centroid_path).is_file():
+            self.centroids = load_pickled_object(centroid_path)
+        else:
+            for aspect, seed_words in config.ASPECT_DICT.items():
+                centroid = self._mean_vec(seed_words, self.model.wv)
+                if centroid is not None:
+                    self.centroids[aspect] = centroid
+
+        if not self.centroids:
+            raise ValueError("The aspect model has no centroids for the configured aspect terms.")
 
     def _l2norm(self, v: np.ndarray) -> np.ndarray:
         """
@@ -121,6 +133,8 @@ class AspectMiner:
     def assign_aspect_to_sentences(
             self,
             sentences: List[str],
+            *,
+            cleansed_sentences: List[str] | None = None,
     ) -> Dict[str, Dict[str, List[str]]]:
         """
         Classify a list of sentences into hotel review aspects.
@@ -128,19 +142,20 @@ class AspectMiner:
         This method processes raw sentences through normalization, cleansing,
         and de-phrasing, then assigns each sentence to the most appropriate
         aspect category based on semantic similarity.
+        Callers that clean a batch of reviews can pass the prepared sentences.
         """
 
         # Get predefined aspect categories from config
         aspects = config.ASPECT_TERMS
         
-        # Preprocess sentences: normalize, cleanse, and remove phrases
-        dnc_sentences = de_phrase(normalize_and_cleanse(sentences))
+        if cleansed_sentences is None:
+            cleansed_sentences = de_phrase(normalize_and_cleanse(sentences))
         
         # Initialize result structure for each aspect
         result = {asp: {'Raw': [], 'Cleansed': []} for asp in aspects}
         
         # Process each sentence and its preprocessed version
-        for sent, dnc_sent in zip(sentences, dnc_sentences):
+        for sent, dnc_sent in zip(sentences, cleansed_sentences, strict=True):
             tokens = dnc_sent.split()
             if not tokens:  # Skip empty sentences after preprocessing
                 continue

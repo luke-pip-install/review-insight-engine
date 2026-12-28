@@ -1,289 +1,318 @@
-from urllib.parse import urljoin
-from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError, expect
-from typing import Dict, Optional, List
+"""Shared Playwright crawler for Google Travel hotel listings and reviews."""
 
+import argparse
+import csv
+import json
+import re
+import sys
+from contextlib import contextmanager
+from itertools import count
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from urllib.parse import urlencode, urljoin, urlsplit
+
+from playwright.sync_api import Locator, Page, TimeoutError as PlaywrightTimeoutError, sync_playwright
+
+
+CROWN_HOTEL_URL = (
+    "https://www.google.com/travel/hotels/entity/ChkI5L3w2vHg_spZGg0vZy8xMXFqNTBmMmN3EAE"
+    "?q=barangaroo&ts=CAEqBwoFOgNBVUQ&ictx=3&qs=CAAgACgA&ap=MAA&ei=JtUwa4HxIa26_PcP_7vTqAk"
+    "&sa=X&ved=2ahUKEwiBnK6DnvOYAxUtHf8IHf_dFJUQyvcEegQIAxA6"
+)
+REVIEW_PANEL_SELECTOR = 'div[jsname="Pa5DKe"]:visible'
+REVIEW_CARD_SELECTOR = "div.Svr5cf.bKhjM"
+EXTERNAL_REVIEW_LABEL = re.compile(r"^Read\s+(?:more|(?:the\s+)?full\s+review)\s+on\s+", re.I)
 GOOGLE_TRAVEL = "https://www.google.com/travel/search"
 SEARCHBOX_NAME = "Search for places, hotels and more"
-HOTEL_LINKS_SELECTOR = "a.PVOOXe"
-
-import random
-from typing import Optional, Dict
-
-USER_AGENTS = [
-    # Desktop & mobile examples – expand this list
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/123.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 13_4) AppleWebKit/605.1.15 "
-    "(KHTML, like Gecko) Version/17.4 Safari/605.1.15",
-    "Mozilla/5.0 (Linux; Android 13; Pixel 7) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/123.0.0.0 Mobile Safari/537.36",
-]
-
-PROXIES = [
-    # Playwright proxy format
-    # {"server": "http://user:pass@host1:port"},
-    # {"server": "http://user:pass@host2:port"},
-]
-
-COOKIES_POOLS = [
-    # Example cookie sets for google.com
-    [
-        {"name": "CONSENT", "value": "YES+...", "domain": ".google.com", "path": "/"},
-    ],
-    [
-        {"name": "CONSENT", "value": "YES+2025...", "domain": ".google.com", "path": "/"},
-    ],
-]
-
-def build_rotated_context(
-    browser,
-    base_url: str = "https://www.google.com",
-    extra_headers: Optional[Dict[str, str]] = None,
-):
-    ua = random.choice(USER_AGENTS)
-    cookies = random.choice(COOKIES_POOLS) if COOKIES_POOLS else []
-    proxy = random.choice(PROXIES) if PROXIES else None
-
-    context_kwargs: Dict = {
-        "user_agent": ua,
-        "extra_http_headers": extra_headers or {},
-        "ignore_https_errors": False,
-    }
-
-    if proxy:
-        context_kwargs["proxy"] = proxy  # Playwright native proxy setting[web:13]
-
-    context = browser.new_context(**context_kwargs)
-
-    if cookies:
-        context.add_cookies(cookies)  # Preload session/csrf/consent cookies[web:8]
-
-    page = context.new_page()
-    return context, page
+HOTEL_LINKS_SELECTOR = "a.PVOOXe[href]"
+REVIEW_BODY_SELECTOR = ".K7oBsc:visible"
 
 
-def collect_hotel_urls_from_results(page, limit: int = 30) -> list[str]:
-    # Wait until results show up
+@contextmanager
+def google_travel_page(*, headless: bool = True):
+    with sync_playwright() as playwright:
+        browser = playwright.chromium.launch(headless=headless)
+        try:
+            yield browser.new_page(locale="en-AU")
+        finally:
+            browser.close()
+
+
+def _hotel_card_attributes(page: Page) -> list[dict[str, str]]:
     cards = page.locator(HOTEL_LINKS_SELECTOR)
-    expect(cards.first).to_be_visible()
+    cards.first.wait_for(state="attached", timeout=15_000)
+    return cards.evaluate_all("""links => links.map(link => ({
+        name: link.getAttribute('aria-label')?.trim()
+            || link.getAttribute('title')?.trim() || link.innerText.trim(),
+        href: link.getAttribute('href').trim(),
+        entity: link.getAttribute('data-href')?.trim() || '',
+    }))""")
 
-    # scroll_to_end(page, pause_ms=800, max_steps=60, stable_rounds=3)
 
-    # Extract href attributes (often relative)
-    hrefs = cards.evaluate_all(
-        "els => els.map(e => e.getAttribute('href')).filter(Boolean)"
+def collect_hotels_from_results(page: Page, limit: int | None = None) -> list[dict[str, str]]:
+    """Read hotel names and absolute URLs from the search result cards."""
+    hotels = []
+    seen_urls = set()
+    seen_entities = set()
+    for card in _hotel_card_attributes(page):
+        if not card["name"] or not card["href"]:
+            continue
+        url = urljoin(page.url, card["href"])
+        if urlsplit(url).scheme not in {"http", "https"}:
+            continue
+        entity = card["entity"]
+        if url in seen_urls or (entity and entity in seen_entities):
+            continue
+        hotels.append({"name": card["name"], "url": url})
+        seen_urls.add(url)
+        if entity:
+            seen_entities.add(entity)
+    return hotels[:limit]
+
+
+def collect_hotel_urls_from_results(page: Page, limit: int | None = 30) -> list[str]:
+    urls = dict.fromkeys(
+        urljoin(page.url, card["href"])
+        for card in _hotel_card_attributes(page)
+        if card["href"]
     )
+    return list(urls)[:limit]
 
-    # Convert to absolute URLs
-    urls = [urljoin(page.url, h) for h in hrefs]
-    # Deduplicate while preserving order
-    urls = list(dict.fromkeys(urls))
-    return urls[:limit]
 
-def open_reviews_on_hotel_page(page, hotel_url: str) -> bool:
-    page.goto(hotel_url, wait_until="domcontentloaded")
+def search_hotels(page: Page, query: str, *, limit: int | None = None) -> list[dict[str, str]]:
+    search_params = urlencode({"q": query.strip()})
+    page.goto(f"{GOOGLE_TRAVEL}?{search_params}", wait_until="domcontentloaded")
+    return collect_hotels_from_results(page, limit)
 
-    reviews_tab = page.locator("div[role='tab']#reviews")
-    try:
-        expect(reviews_tab).to_be_visible(timeout=10_000)
-        reviews_tab.click()
 
-        # (Optional) wait for the reviews panel to appear before scrolling
-        page.wait_for_timeout(800)
-
-        reached_end = scroll_until_end(page, end_selector="text=/end of results|no more results/i")
-        print("Scrolled reviews to end:", reached_end)
-        return True
-    except PlaywrightTimeoutError:
-        return False
-
-def collect_hotel_name(page, url: str) -> Optional[str]:
+def collect_hotel_name(page: Page, url: str) -> str | None:
     page.goto(url, wait_until="domcontentloaded")
-    # name_locator = page.locator(".QORQHb.fZscne").first
-    name_locator = page.get_by_role("heading").first
-
+    heading = page.get_by_role("heading").first
     try:
-        expect(name_locator).to_be_visible(timeout=10_000)
-        return name_locator.inner_text().strip()
+        heading.wait_for(state="visible", timeout=10_000)
     except PlaywrightTimeoutError:
         return None
-
-# SCROLLING
-def get_scroll_height(page) -> int:
-    return page.evaluate("() => document.body.scrollHeight")  # [web:16]
+    return heading.inner_text().strip()
 
 
-def scroll_up_tiny(page, px=200, pause_ms=150):
-    page.mouse.wheel(0, -abs(px))  # negative deltaY scrolls up [web:4]
+def open_reviews_on_hotel_page(page: Page, hotel_url: str) -> bool:
+    """Open the Reviews tab and wait for its first batch."""
+    page.goto(hotel_url, wait_until="domcontentloaded")
+    reviews_tab = page.get_by_role("tab", name="Reviews", exact=True)
+    try:
+        reviews_tab.wait_for(state="visible", timeout=15_000)
+        if reviews_tab.get_attribute("aria-selected") != "true":
+            reviews_tab.click(timeout=15_000)
+
+        panel = page.locator(REVIEW_PANEL_SELECTOR).first
+        panel.wait_for(state="visible", timeout=15_000)
+        panel.locator(REVIEW_CARD_SELECTOR).first.wait_for(state="attached", timeout=15_000)
+    except PlaywrightTimeoutError:
+        return False
+    print(f"Opened the Reviews tab on {page.title()}.", file=sys.stderr)
+    return True
+
+
+def get_scroll_height(page: Page) -> int:
+    return page.evaluate("() => document.scrollingElement.scrollHeight")
+
+
+def scroll_up_tiny(page: Page, px=200, pause_ms=150):
+    page.evaluate("distance => window.scrollBy(0, distance)", -abs(px))
     page.wait_for_timeout(pause_ms)
 
 
-def scroll_down_step(page, px=1000, pause_ms=150):
-    page.mouse.wheel(0, abs(px))  # positive deltaY scrolls down [web:4]
+def scroll_down_step(page: Page, px=1000, pause_ms=500):
+    page.evaluate("distance => window.scrollBy(0, distance)", abs(px))
     page.wait_for_timeout(pause_ms)
 
 
 def scroll_until_end(
-    page,
+    page: Page,
     step_px=1000,
-    pause_ms=250,
+    pause_ms=200,
     rescue_up_px=200,
     max_no_growth=3,
     end_selector: str | None = None,
+    max_steps: int | None = None,
+    *,
+    max_reviews: int | None = None,
 ):
+    """Load batches until the list stops growing or the requested sample is loaded."""
     page.wait_for_selector("body")
-
+    cards = page.locator(REVIEW_PANEL_SELECTOR).locator(REVIEW_CARD_SELECTOR)
     no_growth = 0
-    last_h = get_scroll_height(page)
+    last_position = page.evaluate("window.scrollY")
+    last_height = get_scroll_height(page)
+    last_card_count = cards.count()
 
-    while True:
+    steps = count() if max_steps is None else range(max_steps)
+    for _ in steps:
         if end_selector and page.locator(end_selector).first.is_visible():
-            print("finished")
-            return
+            break
+        if max_reviews is not None and last_card_count >= max_reviews:
+            if len(_visible_written_reviews(cards)) >= max_reviews:
+                break
 
         scroll_down_step(page, px=step_px, pause_ms=pause_ms)
-        h1 = get_scroll_height(page)
-
-        if h1 > last_h:
-            last_h = h1
+        position = page.evaluate("window.scrollY")
+        height = get_scroll_height(page)
+        card_count = cards.count()
+        if card_count // 100 > last_card_count // 100:
+            print(f"Loaded {card_count} review cards.", file=sys.stderr)
+        if position > last_position or height > last_height or card_count > last_card_count:
             no_growth = 0
-            continue
+        else:
+            no_growth += 1
+            if no_growth >= max_no_growth:
+                try:
+                    cards.nth(card_count).wait_for(state="attached", timeout=5_000)
+                except PlaywrightTimeoutError:
+                    break
+                no_growth = 0
+            else:
+                scroll_up_tiny(page, px=rescue_up_px)
+        last_position = position
+        last_height = height
+        last_card_count = card_count
 
-        # No growth after scrolling down -> try tiny scroll up once, then down again
-        scroll_up_tiny(page, px=rescue_up_px, pause_ms=pause_ms)
-        scroll_down_step(page, px=step_px, pause_ms=pause_ms)
-        h2 = get_scroll_height(page)
+    print(f"Scrolled to page position {page.evaluate('window.scrollY'):.0f}.", file=sys.stderr)
 
-        if h2 > last_h:
-            last_h = h2
-            no_growth = 0
-            continue
 
-        no_growth += 1
-        if no_growth >= max_no_growth:
-            print("finished")
-            return
-
-def expand_all_read_more(page) -> int:
-    """Click all visible 'Read more' buttons in the review pane."""
-    buttons = page.get_by_role("button").filter(has_text="Read more")
-    count = buttons.count()
-    print(f"🔍 Found {count} 'Read more' buttons")
-
+def expand_all_read_more(cards: Locator) -> int:
+    """Expand the review text before collecting it."""
+    buttons = cards.get_by_role("button", name="Read more", exact=True).or_(
+        cards.get_by_role("button").filter(has_text=re.compile(r"\bRead more\s*$", re.I))
+    )
     expanded = 0
-    for i in range(count):
+    # Clicking an item removes it from the set of "Read more" buttons.
+    for button in reversed(buttons.all()):
         try:
-            buttons.nth(i).scroll_into_view_if_needed()
-            buttons.nth(i).click(timeout=4000)
-            page.wait_for_timeout(800)
-            expanded += 1
-        except Exception:
+            button.click(timeout=5_000)
+        except PlaywrightTimeoutError:
             continue
+        expanded += 1
     return expanded
 
 
-def collect_reviews(page) -> List[str]:
-    """Expand the reviews and keep collecting from the scrollable review pane until it stops loading new items."""
-    review_container = page.locator('div[jsname="Pa5DKe"]').first
-    review_container.wait_for(state="visible", timeout=20_000)
-    print("✅ Review container found") ####
+def _visible_written_reviews(cards: Locator) -> list[str]:
+    bodies = cards.locator(REVIEW_BODY_SELECTOR).all_inner_texts()
+    return list(dict.fromkeys(text for body in bodies if (text := body.strip())))
 
-    expand_all_read_more(page)
 
-    reviews: List[str] = []
-    same_count_rounds = 0
-    max_rounds_without_growth = 6
-    scroll_iteration = 0 ###
+def collect_reviews(page: Page, limit: int | None = None) -> list[str]:
+    """Expand and collect the visible written reviews from their cards."""
+    # Search each batch for its buttons, then read the text across all batches.
+    panels = page.locator(REVIEW_PANEL_SELECTOR)
+    expanded = sum(
+        expand_all_read_more(panel.locator(REVIEW_CARD_SELECTOR))
+        for panel in reversed(panels.all())
+    )
+    print(f"Expanded {expanded} Read more buttons.", file=sys.stderr)
 
-    while same_count_rounds < max_rounds_without_growth:
-        scroll_iteration += 1 ###
-        print(f"\n📜 Scroll iteration {scroll_iteration}:")###
-        
-        review_container.evaluate("(el) => { el.scrollTop = el.scrollHeight; }")
-        page.wait_for_timeout(2000)
+    cards = panels.locator(REVIEW_CARD_SELECTOR)
+    return _visible_written_reviews(cards)[:limit]
 
-        # Read the full HTML of the container and extract review-like text blocks.
-        html = review_container.inner_html()
-        print(f"  Container HTML length: {len(html)}")
 
-        # Very simple extraction from the rendered HTML.
-        # This is intentionally broad so we can see what Google is actually rendering.
-        import re
+def collect_review_source_links(page: Page) -> dict[str, str]:
+    """Keep one review URL per external provider, preferring the full-review link."""
+    cards = page.locator(REVIEW_PANEL_SELECTOR).locator(REVIEW_CARD_SELECTOR)
+    full_review_links = cards.get_by_role("link", name=EXTERNAL_REVIEW_LABEL)
+    attribution_links = cards.locator("a.YhR3n[href]:visible")
 
-        snippets = re.findall(r">([^<>]{10,})<", html)
-        cleaned = []
-        for s in snippets:
-            text = re.sub(r"\s+", " ", s).strip()
-            if 20 <= len(text) <= 1000 and text.lower() not in {"read more", "more", "less"}:
-                cleaned.append(text)
+    source_links = {}
+    for links in (full_review_links, attribution_links):
+        for link in links.evaluate_all("""anchors => anchors.map(anchor => ({
+            label: (anchor.getAttribute('aria-label') || anchor.innerText || '').trim(),
+            url: typeof anchor.href === 'string' ? anchor.href : '',
+        }))"""):
+            if not link["url"].startswith(("https://", "http://")):
+                continue
+            label = EXTERNAL_REVIEW_LABEL.sub("", link["label"])
+            provider = re.sub(r"[^a-z0-9]", "", label.casefold())
+            if not provider or provider in {"google", "googlemaps"}:
+                continue
+            key = "trip_advisor" if provider == "tripadvisor" else provider
+            source_links.setdefault(key, link["url"])
+    return source_links
 
-        unique_snippets = []
-        for s in cleaned:
-            if s not in unique_snippets:
-                unique_snippets.append(s)
 
-        print(f"  Extracted {len(unique_snippets)} candidate snippets from container HTML")
-        for j, snippet in enumerate(unique_snippets[:8], 1):
-            preview = snippet.replace("\n", " ")[:140]
-            print(f"    [{j}] {preview}...")
+def crawl_reviews(
+    url: str,
+    *,
+    headless: bool = False,
+    source_links: dict[str, str] | None = None,
+    limit: int | None = None,
+) -> list[str]:
+    """Crawl written reviews and optionally populate one link per external source."""
+    with google_travel_page(headless=headless) as page:
+        if not open_reviews_on_hotel_page(page, url):
+            raise PlaywrightTimeoutError("Could not open the hotel's Reviews tab.")
+        scroll_until_end(page, max_reviews=limit)
+        if source_links is not None:
+            source_links.update(collect_review_source_links(page))
+        return collect_reviews(page, limit=limit)
 
-        new_reviews = [s for s in unique_snippets if s not in reviews]
-        print(f"  New reviews found: {len(new_reviews)}")
 
-        if new_reviews:
-            reviews.extend(new_reviews)
-            same_count_rounds = 0
-        else:
-            same_count_rounds += 1
-
-    return reviews
-def main():
-    with sync_playwright() as p:
-        browser = p.chromium.launch(headless=False)
-
-        # Initial navigation (optional “warming” context)
-        warm_ctx = browser.new_context()
-        warm_page = warm_ctx.new_page()
-        warm_page.goto(GOOGLE_TRAVEL, wait_until="domcontentloaded")
-        search = warm_page.get_by_role("combobox", name=SEARCHBOX_NAME)
-        search.wait_for(state="visible")
-        search.click()
-        search.fill("hotels")
-        warm_page.wait_for_timeout(1000)
-        search.press("Enter")
-        warm_page.wait_for_timeout(2000)
-
-        hotel_urls = collect_hotel_urls_from_results(warm_page, limit=30)
-        warm_ctx.close()
-
-        hotel_names = []
-
-        for url in hotel_urls:
-            ctx, page = build_rotated_context(
-                browser,
-                base_url="https://www.google.com",
-                extra_headers={
-                    "Accept-Language": random.choice(
-                        ["en-US,en;q=0.9", "en-AU,en;q=0.8", "en-GB,en;q=0.8"]
-                    ),
-                },
-            )
+def save_reviews_csv(path: Path, reviews: list[str], *, overwrite: bool) -> Path:
+    if overwrite:
+        output = NamedTemporaryFile(
+            mode="w", dir=path.parent, encoding="utf-8", newline="", delete=False
+        )
+    else:
+        for number in count(1):
+            candidate = path if number == 1 else path.with_name(f"{path.stem}_{number}{path.suffix}")
             try:
-                name = collect_hotel_name(page, url)
-                print(url, name)
-                hotel_names.append(name)
-                # ok = open_reviews_on_hotel_page(page, url)
-                # if not ok:
-                #     print("Could not open reviews tab")
-                #     continue
+                output = candidate.open("x", encoding="utf-8", newline="")
+                break
+            except FileExistsError:
+                continue
 
-            # for name in hotel_names:
-            #     print(name)
-            finally:
-                ctx.close()
+    destination = Path(output.name)
+    try:
+        with output:
+            writer = csv.writer(output)
+            writer.writerow(["review"])
+            writer.writerows((review,) for review in reviews)
+        if overwrite:
+            destination.replace(path)
+            return path
+    except BaseException:
+        destination.unlink(missing_ok=True)
+        raise
+    return destination
 
-        browser.close()
+
+def parse_review_args(default_url: str = CROWN_HOTEL_URL) -> tuple[argparse.ArgumentParser, argparse.Namespace]:
+    parser = argparse.ArgumentParser(description="Collect written Google Travel reviews with Playwright.")
+    parser.add_argument("--url", default=default_url, help="Hotel page (default: Crown Towers Sydney).")
+    parser.add_argument("--headless", action="store_true", help="Run without a visible browser window.")
+    parser.add_argument("--output", type=Path, help="Save a UTF-8 CSV, adding a number if the name is taken.")
+    parser.add_argument("--overwrite", action="store_true", help="Replace an existing --output CSV.")
+    args = parser.parse_args()
+    if args.overwrite and args.output is None:
+        parser.error("--overwrite requires --output.")
+    return parser, args
 
 
-if __name__ == "__main__": 
+def write_review_output(
+    parser: argparse.ArgumentParser, args: argparse.Namespace, reviews: list[str]
+) -> None:
+    if not reviews:
+        parser.exit(1, "No written reviews were collected.\n")
+    if args.output is None:
+        print(json.dumps(reviews, indent=2))
+        return
+
+    saved_path = save_reviews_csv(args.output, reviews, overwrite=args.overwrite)
+    print(f"Saved {len(reviews)} written reviews to {saved_path}.")
+
+
+def main():
+    parser, args = parse_review_args()
+    reviews = crawl_reviews(args.url, headless=args.headless)
+    write_review_output(parser, args, reviews)
+
+
+if __name__ == "__main__":
     main()
